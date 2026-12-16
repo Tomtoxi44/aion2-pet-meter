@@ -1642,7 +1642,7 @@ RAID_ROWS, RAID_ROW_H = 24, 14  # mode raid compact (option ⋯ → Combat, coup
 COMBAT_LAYOUT = 3  # version des réglages du tableau : 2 (v0.8.3) plus compact, tailles reprises de NotMeter remplacées ;
                    # 3 (v0.8.9) base de la contribution (part du groupe ou % des PV du boss), reprise de NotMeter
 # Couleur des barres par classe (2 premiers chiffres des sorts).
-CLASS_COLORS = {11: "#D9A066", 12: "#7FB2E5", 13: "#B48CE0", 14: "#7CC48A", 15: "#E07A7A", 16: "#5FC9C2", 17: "#E6D27A", 18: "#E596C8"}
+CLASS_COLORS = {11: "#D9A066", 12: "#7FB2E5", 13: "#B48CE0", 14: "#7CC48A", 15: "#E07A7A", 16: "#5FC9C2", 17: "#E6D27A", 18: "#E596C8", 19: "#E8915A"}  # 19 : Pugiliste (saison 2)
 NOTMETER_SETTINGS = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Not4You-Meter", "settings.json")
 
 
