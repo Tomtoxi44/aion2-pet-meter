@@ -6586,14 +6586,14 @@ def run_overlay():
                 # Un Builder d'avant la v1.1.121 ne lit pas les pièces d'équipement du Marché (et ne renvoie pas « reader »).
                 hdv_say(L["hdv_old" if (read.get("reader") or 1) < 2 else "hdv_empty"].format(n=n), "warn")
             else:
-                sig = tuple(sorted((x["name"].lower(), x["price"]) for x in lines))
+                sig = tuple(sorted((x["name"].lower(), x["price"], bool(x.get("world"))) for x in lines))
                 if sig in hdv["seen"]:
                     if not tr.hdv_auto:  # automatique : une page déjà lue revient souvent (retour en arrière), sans gêne
                         hdv_say(L["hdv_dup"].format(n=n), "warn")
                 else:
                     hdv["seen"].add(sig)
-                    for x in lines:  # un objet vu sur deux pages : la dernière lecture l'emporte
-                        hdv["lines"][" ".join(x["name"].lower().split())] = x
+                    for x in lines:  # un objet vu sur deux pages : la dernière lecture l'emporte (marché mondial à part)
+                        hdv["lines"][(" ".join(x["name"].lower().split()), bool(x.get("world")))] = x
                     names = ", ".join(x["name"] for x in lines[:2]) + ("…" if len(lines) > 2 else "")
                     hdv_say(L["hdv_read"].format(names=names, p=plural(len(lines), "hdv_prices")), "ok")
             if hdv["send_after"] and hdv["reading"] <= 0:
