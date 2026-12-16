@@ -2614,6 +2614,7 @@ class Tracker:
         self.pace = {}  # familier -> [(heure, âmes)] depuis sa dernière pause : rythme du farm en cours, pas gardé
         self.hdv_key = "F9"        # touche du relevé HdV (⋯ → Outils), posée seulement pendant un relevé
         self.hdv_pos = None        # place de la pastille du relevé HdV (déplacée à la souris)
+        self.hdv_auto = True       # relevé HdV : capture toute seule de la fenêtre du jeu, sans touche (⋯ → Outils)
         self.auras_pos = None      # place de la rangée d'auras (coin haut gauche des icônes), choisie avec « Placer les auras »
         self.capture_game_only = False  # capture limitée aux connexions du jeu (menu Outils, essai), coupée par défaut, prise au lancement
         self.auto_report = True   # « le jeu a changé » : signalement envoyé tout seul à Aion 2 Todo (menu Outils), une fois par version
@@ -2701,6 +2702,7 @@ class Tracker:
         self.capture_game_only = d.get("capture_game_only", False)
         self.hdv_key = d.get("hdv_key") if d.get("hdv_key") in HDV_KEYS else "F9"
         self.hdv_pos = d.get("hdv_pos")
+        self.hdv_auto = d.get("hdv_auto", True)
         self.auras_pos = d.get("auras_pos")
         self.auto_report = d.get("auto_report", True)
         self.changed_reported = d.get("changed_reported")
@@ -2762,7 +2764,7 @@ class Tracker:
              "servers": self.servers, "width": self.width, "show_list": self.show_list,
              "tips_seen": self.tips_seen, "detail_full": self.detail_full, "gather_toast": self.gather_toast, "pet_toast": self.pet_toast,
              "ready_hint": self.ready_hint, "aggro_hint": self.aggro_hint, "farm_rates": self.farm_rates, "capture_game_only": self.capture_game_only, "auto_update": self.auto_update,
-             "auto_report": self.auto_report, "changed_reported": self.changed_reported, "hdv_key": self.hdv_key, "hdv_pos": self.hdv_pos, "auras_pos": self.auras_pos,
+             "auto_report": self.auto_report, "changed_reported": self.changed_reported, "hdv_key": self.hdv_key, "hdv_pos": self.hdv_pos, "hdv_auto": self.hdv_auto, "auras_pos": self.auras_pos,
              "combat": self.combat, "combat_imported": self.combat_imported, "combat_layout": COMBAT_LAYOUT,
              "record_fights": self.record_fights, "record_all_fights": self.record_all_fights, "client_id": self.client_id,
              "settings_changed": self.settings_changed, "settings_hash": self.settings_hash}
@@ -3607,6 +3609,32 @@ def find_game_window():
     return best[0]
 
 
+def game_in_front():
+    """Le jeu est la fenêtre active (relevé HdV automatique : rien n'est capturé quand tu es ailleurs)."""
+    import ctypes
+    from ctypes import wintypes
+    import psutil
+    user32 = ctypes.windll.user32
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), ctypes.byref(pid))
+    try:
+        return psutil.Process(pid.value).name().lower() == "aion2.exe"
+    except Exception:
+        return False
+
+
+def hide_from_capture(win):
+    """La fenêtre n'apparaît plus sur les captures d'écran (WDA_EXCLUDEFROMCAPTURE, Windows 10 2004 et plus), mais reste
+    visible à l'écran : la pastille du relevé HdV automatique ne masque pas le Marché sans clignoter. False si refusé."""
+    try:
+        import ctypes
+        u32 = ctypes.windll.user32
+        hwnd = u32.GetParent(win.winfo_id()) or win.winfo_id()
+        return bool(u32.SetWindowDisplayAffinity(hwnd, 0x11))
+    except Exception:
+        return False
+
+
 # Relevé HdV (⋯ → Outils) : touches proposées pour capturer (F9 par défaut) ; les captures attendent ici le temps d'être lues.
 HDV_KEYS = {"F6": 0x75, "F7": 0x76, "F8": 0x77, "F9": 0x78, "F10": 0x79, "F11": 0x7A, "F12": 0x7B}
 HDV_DIR = os.path.join(os.environ.get("LOCALAPPDATA", APP_DIR), "AION2-pet-meter", "hdv")
@@ -3815,18 +3843,29 @@ class HdvSession:
         self.n = 0
         self.closed = False
         self.dir = os.path.join(HDV_DIR, time.strftime("%Y%m%d-%H%M%S"))
+        self.thumb = None  # petite image de la dernière capture lue (mode automatique : une page déjà lue n'est pas relue)
         threading.Thread(target=self.work, daemon=True).start()
 
-    def shoot(self):
+    def shoot(self, auto=False):
+        """Capture la fenêtre du jeu et la met en lecture. Automatique : rien si l'écran n'a pas changé depuis la dernière
+        capture (même page du Marché) ; False dans ce cas."""
         from PIL import ImageGrab
         rect = find_game_window()
         if not rect:
-            self.emit(("hdv", "nogame", self))
-            return
+            if not auto:
+                self.emit(("hdv", "nogame", self))
+            return False
         img = ImageGrab.grab(bbox=rect, all_screens=True)
+        if auto:
+            from PIL import ImageChops, ImageStat
+            thumb = img.convert("L").resize((96, 54))
+            if self.thumb is not None and ImageStat.Stat(ImageChops.difference(thumb, self.thumb)).mean[0] < 1.5:
+                return False
+            self.thumb = thumb
         self.n += 1
         self.emit(("hdv", "busy", self, self.n))
-        self.jobs.put(("read", self.n, img))
+        self.jobs.put(("read", self.n, (img, auto)))
+        return True
 
     def send(self, lines):
         self.jobs.put(("send", 0, lines))
@@ -3855,13 +3894,15 @@ class HdvSession:
                     if self.closed:
                         continue
                     png = os.path.join(self.dir, f"{n:03}.png")
+                    data, auto = data
                     try:
                         data.save(png, compress_level=1)
                         read = self.builder("--hdv-read", png, png[:-4] + ".json", timeout=60)
                     except Exception as e:
                         log("relevé HdV, lecture :", repr(e))
                         read = {"problem": "error", "lines": []}
-                    if not [x for x in read.get("lines") or [] if x.get("name") and x.get("price")]:
+                    # Automatique : une capture sans le Marché est normale (rien gardé, rien au journal).
+                    if not auto and not [x for x in read.get("lines") or [] if x.get("name") and x.get("price")]:
                         # Rien de lu : la dernière capture non lue reste sur ce PC (HDV_DIR\non-lue.png), pour comprendre pourquoi.
                         try:
                             shutil.copyfile(png, os.path.join(HDV_DIR, "non-lue.png"))
@@ -4299,7 +4340,9 @@ TEXT = {
         "layout_pet_toast": "Familiers : petit message en bas à droite (cumulé pendant que tu farmes)",
         "hdv_start": "Relevé HdV (touche {k})", "hdv_stop": "Arrêter le relevé HdV", "hdv_key": "Touche du relevé HdV",
         "hdv_title": "Relevé HdV · {k}", "hdv_shots": "{n} captures", "hdv_shots_1": "{n} capture", "hdv_prices": "{n} prix", "hdv_prices_1": "{n} prix",
-        "hdv_hint": "Ouvre le Marché, puis {k} à chaque page", "hdv_reading": "Lecture de la capture {n}…",
+        "hdv_hint": "Ouvre le Marché, puis {k} à chaque page", "hdv_auto": "Relevé HdV : capture automatique",
+        "hdv_hint_auto": "Parcours le Marché : chaque page est lue toute seule", "hdv_waiting": "En attente du Marché (jeu au premier plan)…",
+        "hdv_autosend": "Marché fermé : envoi des prix…", "hdv_idle": "Rien vu du Marché depuis 10 min : relevé arrêté", "hdv_reading": "Lecture de la capture {n}…",
         "hdv_read": "✓ {names} · {p}", "hdv_dup": "Capture {n} : déjà lue", "hdv_titles": "Capture {n} : titres des colonnes pas vus, refais-la",
         "hdv_empty": "Capture {n} : aucun prix lu · image gardée : AION2-pet-meter\\hdv\\non-lue.png", "hdv_error": "Capture {n} : lecture impossible",
         "hdv_old": "Capture {n} : relance Aion 2 Builder (sa mise à jour lit l'équipement du Marché)", "hdv_nogame": "Fenêtre du jeu introuvable",
@@ -4451,7 +4494,9 @@ TEXT = {
         "layout_pet_toast": "Питомцы: маленькое уведомление внизу справа (накопительное, пока фармишь)",
         "hdv_start": "Цены аукциона (клавиша {k})", "hdv_stop": "Остановить сбор цен аукциона", "hdv_key": "Клавиша сбора цен аукциона",
         "hdv_title": "Цены аукциона · {k}", "hdv_shots": "снимков: {n}", "hdv_shots_1": "снимков: {n}", "hdv_prices": "цен: {n}", "hdv_prices_1": "цен: {n}",
-        "hdv_hint": "Откройте аукцион и жмите {k} на каждой странице", "hdv_reading": "Чтение снимка {n}…",
+        "hdv_hint": "Откройте аукцион и жмите {k} на каждой странице", "hdv_auto": "Цены аукциона: автоматические снимки",
+        "hdv_hint_auto": "Листайте аукцион: каждая страница читается сама", "hdv_waiting": "Ожидание аукциона (игра на переднем плане)…",
+        "hdv_autosend": "Аукцион закрыт: отправка цен…", "hdv_idle": "Аукцион не виден 10 мин: сбор остановлен", "hdv_reading": "Чтение снимка {n}…",
         "hdv_read": "✓ {names} · {p}", "hdv_dup": "Снимок {n}: уже прочитан", "hdv_titles": "Снимок {n}: не видно заголовков столбцов, переснимите",
         "hdv_empty": "Снимок {n}: цены не найдены · снимок сохранён: AION2-pet-meter\\hdv\\non-lue.png", "hdv_error": "Снимок {n}: не удалось прочитать",
         "hdv_old": "Снимок {n}: перезапусти Aion 2 Builder (обновление читает снаряжение)", "hdv_nogame": "Окно игры не найдено",
@@ -4584,7 +4629,9 @@ TEXT = {
         "layout_pet_toast": "Pets: small toast at bottom right (adds up while you farm)",
         "hdv_start": "Market price run (key {k})", "hdv_stop": "Stop the market price run", "hdv_key": "Market price run key",
         "hdv_title": "Market run · {k}", "hdv_shots": "{n} shots", "hdv_shots_1": "{n} shot", "hdv_prices": "{n} prices", "hdv_prices_1": "{n} price",
-        "hdv_hint": "Open the Market, then {k} on each page", "hdv_reading": "Reading shot {n}…",
+        "hdv_hint": "Open the Market, then {k} on each page", "hdv_auto": "Market run: automatic captures",
+        "hdv_hint_auto": "Browse the Market: each page is read on its own", "hdv_waiting": "Waiting for the Market (game in front)…",
+        "hdv_autosend": "Market closed: sending prices…", "hdv_idle": "No Market seen for 10 min: run stopped", "hdv_reading": "Reading shot {n}…",
         "hdv_read": "✓ {names} · {p}", "hdv_dup": "Shot {n}: already read", "hdv_titles": "Shot {n}: column titles not seen, take it again",
         "hdv_empty": "Shot {n}: no price read · image kept: AION2-pet-meter\\hdv\\non-lue.png", "hdv_error": "Shot {n}: could not read it",
         "hdv_old": "Shot {n}: restart Aion 2 Builder (its update reads gear on the Market)", "hdv_nogame": "Game window not found",
@@ -6303,7 +6350,7 @@ def run_overlay():
 
     def hdv_reset():
         hdv.update(lines={}, seen=set(), shots=0, reading=0, status=None, tone="mist", label=None,
-                   sending=False, send_after=False, confirm=False, done=False)
+                   sending=False, send_after=False, confirm=False, done=False, misses=0, excluded=False)
 
     hdv_reset()
 
@@ -6323,7 +6370,31 @@ def run_overlay():
             session.close()
             return
         hdv["session"] = session
-        hdv_say(L["hdv_hint"].format(k=tr.hdv_key))
+        hdv_say(L["hdv_hint_auto"] if tr.hdv_auto else L["hdv_hint"].format(k=tr.hdv_key))
+        gen = hdv["gen"]
+        root.after(1500, lambda: hdv_tick(gen))
+
+    def hdv_tick(gen):
+        """Relevé automatique : toutes les 2 s (5 s tant que le Marché n'est pas vu), une capture si le jeu est au premier
+        plan, qu'aucune lecture n'est en cours et que l'écran a changé. Marché refermé après des prix lus : envoi tout seul."""
+        session = hdv["session"]
+        if session is None or hdv["gen"] != gen or hdv["sending"] or hdv["done"]:
+            return
+        if tr.hdv_auto and hdv["reading"] <= 0:
+            try:
+                if game_in_front():
+                    win = hdv["win"]
+                    if not hdv["excluded"] and win is not None and win.winfo_exists():
+                        win.withdraw()  # Windows trop ancien pour cacher la pastille des captures : elle s'efface un instant
+                        root.update_idletasks()
+                    try:
+                        session.shoot(auto=True)
+                    finally:
+                        if not hdv["excluded"] and win is not None and win.winfo_exists():
+                            win.deiconify()
+            except Exception as e:
+                log_rare("hdv-auto", "relevé HdV automatique :", repr(e))
+        root.after(2000 if hdv["misses"] == 0 else 5000, lambda: hdv_tick(gen))
 
     def hdv_hotkey(session):
         """Regarde la touche du relevé, quelle que soit la fenêtre active (le jeu d'habitude)."""
@@ -6382,6 +6453,8 @@ def run_overlay():
                 pos = [(game[0] + game[2]) // 2 - w // 2, game[1] + 48] if game else [root.winfo_screenwidth() // 2 - w // 2, 48]
             win.geometry(f"{w}x{h}+{pos[0]}+{pos[1]}")
             win.deiconify()
+            win.update_idletasks()
+            hdv["excluded"] = hide_from_capture(win)
         c = hdv["canvas"]
         c.delete("all")
         c.configure(bg=ABYSS)
@@ -6488,6 +6561,23 @@ def run_overlay():
             hdv["reading"] -= 1
             n, read = ev[3], ev[4] or {}
             lines = [x for x in read.get("lines") or [] if x.get("name") and x.get("price")]
+            if tr.hdv_auto and not lines and read.get("problem") != "error":
+                # Automatique : pas de Marché sur cette capture. Après des prix lus, ~30 s sans Marché : envoi ; rien en 10 min : fin.
+                hdv["misses"] += 1
+                if hdv["lines"] and hdv["misses"] >= 6:
+                    hdv_say(L["hdv_autosend"])
+                    hdv_send()
+                elif not hdv["lines"] and hdv["misses"] >= 120:
+                    hdv_say(L["hdv_idle"], "warn")
+                    hdv_finish(6000)
+                elif not hdv["lines"]:
+                    hdv_say(L["hdv_waiting"])
+                if hdv["send_after"] and hdv["reading"] <= 0:
+                    hdv["send_after"] = False
+                    hdv_go()
+                return
+            if lines:
+                hdv["misses"] = 0
             if read.get("problem") == "error":
                 hdv_say(L["hdv_error"].format(n=n), "bad")
             elif read.get("problem"):
@@ -6498,7 +6588,8 @@ def run_overlay():
             else:
                 sig = tuple(sorted((x["name"].lower(), x["price"]) for x in lines))
                 if sig in hdv["seen"]:
-                    hdv_say(L["hdv_dup"].format(n=n), "warn")
+                    if not tr.hdv_auto:  # automatique : une page déjà lue revient souvent (retour en arrière), sans gêne
+                        hdv_say(L["hdv_dup"].format(n=n), "warn")
                 else:
                     hdv["seen"].add(sig)
                     for x in lines:  # un objet vu sur deux pages : la dernière lecture l'emporte
@@ -6819,6 +6910,12 @@ def run_overlay():
             info_state["v"] = ("capture_restart", time.time() + 6)
             root.after(6200, draw)
             draw()
+        def flip_hdv_auto():
+            tr.hdv_auto = not tr.hdv_auto; dirty["v"] = True
+            if hdv["session"]:
+                hdv["misses"] = 0
+                hdv_say(L["hdv_hint_auto"] if tr.hdv_auto else L["hdv_hint"].format(k=tr.hdv_key))
+            draw()
         def flip_auto_report():
             tr.auto_report = not tr.auto_report; dirty["v"] = True; draw()
         def flip_auto_update():  # décochée : la pastille revient pour une version déjà téléchargée
@@ -6833,7 +6930,7 @@ def run_overlay():
                 (L["open_site"], lambda: webbrowser.open(SYNC_URL.rsplit("/api/", 1)[0]))]
         hdv_item = (L["hdv_stop"], hdv_close) if hdv["session"] else (L["hdv_start"].format(k=tr.hdv_key), hdv_start)
         hdv_keys = [(("✓ " if tr.hdv_key == k else "    ") + k, lambda k=k: hdv_set_key(k)) for k in HDV_KEYS]
-        tools = [hdv_item, (L["hdv_key"], hdv_keys), None, *rec_items(), (L["fights_menu"], fight_items()), None,
+        tools = [hdv_item, (L["hdv_key"], hdv_keys), (("✓ " if tr.hdv_auto else "    ") + L["hdv_auto"], flip_hdv_auto), None, *rec_items(), (L["fights_menu"], fight_items()), None,
                  (("✓ " if tr.capture_game_only else "    ") + L["capture_game_only"], flip_capture),
                  (("✓ " if tr.auto_report else "    ") + L["auto_report"], flip_auto_report), None,
                  (L["bug_menu"], report_bug), None, (L["clear"], clear)]
